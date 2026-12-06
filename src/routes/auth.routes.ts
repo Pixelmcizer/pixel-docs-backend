@@ -11,6 +11,7 @@ import {
   verifyEmail,
 } from '../controllers/auth.controller';
 import { requireAuth } from '../middleware/auth.middleware';
+import { rateLimitUserApi } from '../middleware/rate-limit.middleware';
 
 const router = Router();
 
@@ -22,6 +23,6 @@ router.post('/refresh', refresh);
 router.post('/logout', logout);
 router.post('/forgot-password', forgotPassword);
 router.post('/reset-password', resetPassword);
-router.get('/me', requireAuth, getMe);
+router.get('/me', requireAuth, rateLimitUserApi, getMe);
 
 export default router;
