@@ -10,7 +10,10 @@ export interface TokenBucketPolicy {
   refillPerSecond: number;
 }
 
-export const USER_RATE_LIMIT_POLICIES: Record<UserBucketName, TokenBucketPolicy> = {
+export const USER_RATE_LIMIT_POLICIES: Record<
+  UserBucketName,
+  TokenBucketPolicy
+> = {
   api: {
     tokensColumn: 'apiRateLimitTokens',
     updatedAtColumn: 'apiRateLimitUpdatedAt',
@@ -105,10 +108,15 @@ export async function consumeUserTokenBucket(
     };
   }
 
-  const currentTokens = Math.max(0, Number(existingRows[0].current_tokens ?? 0));
+  const currentTokens = Math.max(
+    0,
+    Number(existingRows[0].current_tokens ?? 0),
+  );
   const deficit = Math.max(0, cost - currentTokens);
   const retryAfterSeconds =
-    refillPerSecond > 0 ? Math.max(1, Math.ceil(deficit / refillPerSecond)) : 60;
+    refillPerSecond > 0
+      ? Math.max(1, Math.ceil(deficit / refillPerSecond))
+      : 60;
 
   return {
     allowed: false,

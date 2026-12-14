@@ -1,13 +1,27 @@
-import { IsNull } from 'typeorm';
-import { AppDataSource } from '../data-source';
-import { Document } from '../entities/Document';
-import { DocumentComment } from '../entities/DocumentComment';
-import { DocumentMember } from '../entities/DocumentMember';
+import type { Document } from '../entities/Document';
+import type { DocumentMember } from '../entities/DocumentMember';
 import { DocumentRole, DocumentShareAccess } from '../entities/document.enum';
-import { User } from '../entities/User';
+import type { User } from '../entities/User';
+import {
+  createDocumentComment,
+  createDocumentWithOwner,
+  findActiveDocumentById,
+  findActiveDocumentCommentById,
+  findDocumentMember,
+  listDocumentComments,
+  listDocumentMembers,
+  listDocumentMembershipsForUser,
+  saveDocument,
+  saveDocumentMember,
+  softDeleteDocumentById,
+  upsertDocumentMember,
+  type DocumentListFilter,
+} from '../repositories/document.repository';
+import { findActiveUserByEmail } from '../repositories/user.repository';
 import { HttpError } from '../utils/http-error';
+import { sendDocumentInviteEmail } from '../utils/mailer';
 
-export type DocumentListFilter = 'all' | 'owned' | 'shared';
+export type { DocumentListFilter };
 
 export interface UserSummaryDto {
   id: string;
@@ -87,22 +101,12 @@ async function resolveDocumentAccess(
   member: DocumentMember | null;
   role: DocumentRole;
 }> {
-  const docRepo = AppDataSource.getRepository(Document);
-  const memberRepo = AppDataSource.getRepository(DocumentMember);
-
-  const doc = await docRepo.findOne({
-    where: { id: documentId, deletedAt: IsNull() },
-    relations: { owner: true, lastEditedBy: true },
-  });
-
+  const doc = await findActiveDocumentById(documentId);
   if (!doc) {
     throw new HttpError(404, 'Document not found');
   }
 
-  const member = await memberRepo.findOne({
-    where: { documentId, userId },
-  });
-
+  const member = await findDocumentMember(documentId, userId);
   if (member) {
     return { doc, member, role: member.role };
   }
@@ -129,30 +133,11 @@ export async function listDocuments(input: {
       : 'all';
   const search = typeof input.search === 'string' ? input.search.trim() : '';
 
-  const qb = AppDataSource.getRepository(DocumentMember)
-    .createQueryBuilder('member')
-    .innerJoinAndSelect('member.document', 'doc')
-    .innerJoinAndSelect('doc.owner', 'owner')
-    .leftJoinAndSelect('doc.lastEditedBy', 'lastEditedBy')
-    .where('member.userId = :userId', { userId: input.userId })
-    .andWhere('doc.deletedAt IS NULL');
-
-  if (filter === 'owned') {
-    qb.andWhere('member.role = :ownerRole', { ownerRole: DocumentRole.OWNER });
-  } else if (filter === 'shared') {
-    qb.andWhere('member.role != :ownerRole', { ownerRole: DocumentRole.OWNER });
-  }
-
-  if (search) {
-    qb.andWhere(
-      '(doc.name ILIKE :search OR COALESCE(doc.previewText, \'\') ILIKE :search)',
-      { search: `%${search}%` },
-    );
-  }
-
-  qb.orderBy('member.isPinned', 'DESC').addOrderBy('doc.updatedAt', 'DESC');
-
-  const memberships = await qb.getMany();
+  const memberships = await listDocumentMembershipsForUser({
+    userId: input.userId,
+    filter,
+    search,
+  });
 
   return memberships.map((m) => ({
     id: m.document.id,
@@ -191,29 +176,12 @@ export async function createDocument(input: {
       ? input.shareAccess
       : DocumentShareAccess.PRIVATE;
 
-  const createdId = await AppDataSource.transaction(async (manager) => {
-    const docRepo = manager.getRepository(Document);
-    const memberRepo = manager.getRepository(DocumentMember);
-
-    const doc = docRepo.create({
-      name,
-      yjsState,
-      previewText,
-      ownerId: input.userId,
-      lastEditedById: input.userId,
-      shareAccess,
-    });
-    await docRepo.save(doc);
-
-    const ownerMember = memberRepo.create({
-      documentId: doc.id,
-      userId: input.userId,
-      role: DocumentRole.OWNER,
-      isPinned: false,
-    });
-    await memberRepo.save(ownerMember);
-
-    return doc.id;
+  const createdId = await createDocumentWithOwner({
+    name,
+    yjsState,
+    previewText,
+    ownerId: input.userId,
+    shareAccess,
   });
 
   return getDocumentById({ documentId: createdId, userId: input.userId });
@@ -228,11 +196,7 @@ export async function getDocumentById(input: {
     input.userId,
   );
 
-  const members = await AppDataSource.getRepository(DocumentMember).find({
-    where: { documentId: doc.id },
-    relations: { user: true },
-    order: { createdAt: 'ASC' },
-  });
+  const members = await listDocumentMembers(doc.id);
 
   return {
     id: doc.id,
@@ -280,7 +244,10 @@ export async function updateDocument(input: {
   }
 
   if (input.shareAccess !== undefined && role !== DocumentRole.OWNER) {
-    throw new HttpError(403, 'Only the document owner can change sharing settings');
+    throw new HttpError(
+      403,
+      'Only the document owner can change sharing settings',
+    );
   }
 
   if (input.name !== undefined) {
@@ -316,11 +283,11 @@ export async function updateDocument(input: {
     doc.lastEditedById = input.userId;
   }
 
-  await AppDataSource.getRepository(Document).save(doc);
+  await saveDocument(doc);
 
   if (typeof input.isPinned === 'boolean' && member) {
     member.isPinned = input.isPinned;
-    await AppDataSource.getRepository(DocumentMember).save(member);
+    await saveDocumentMember(member);
   }
 
   return getDocumentById({ documentId: doc.id, userId: input.userId });
@@ -336,10 +303,13 @@ export async function deleteDocument(input: {
   );
 
   if (role !== DocumentRole.OWNER) {
-    throw new HttpError(403, 'Only the document owner can delete this document');
+    throw new HttpError(
+      403,
+      'Only the document owner can delete this document',
+    );
   }
 
-  await AppDataSource.getRepository(Document).softDelete({ id: doc.id });
+  await softDeleteDocumentById(doc.id);
 }
 
 export async function listComments(input: {
@@ -348,11 +318,7 @@ export async function listComments(input: {
 }): Promise<DocumentCommentDto[]> {
   await resolveDocumentAccess(input.documentId, input.userId);
 
-  const comments = await AppDataSource.getRepository(DocumentComment).find({
-    where: { documentId: input.documentId, deletedAt: IsNull() },
-    relations: { author: true, resolvedBy: true },
-    order: { createdAt: 'ASC' },
-  });
+  const comments = await listDocumentComments(input.documentId);
 
   return comments.map((c) => ({
     id: c.id,
@@ -381,22 +347,22 @@ export async function createComment(input: {
     throw new HttpError(400, 'Comment content is required');
   }
 
-  const commentRepo = AppDataSource.getRepository(DocumentComment);
   const parentId =
     typeof input.parentId === 'string' && input.parentId.trim()
       ? input.parentId.trim()
       : null;
 
   if (parentId) {
-    const parent = await commentRepo.findOne({
-      where: { id: parentId, documentId: input.documentId, deletedAt: IsNull() },
-    });
+    const parent = await findActiveDocumentCommentById(
+      parentId,
+      input.documentId,
+    );
     if (!parent) {
       throw new HttpError(404, 'Parent comment not found');
     }
   }
 
-  const comment = commentRepo.create({
+  const saved = await createDocumentComment({
     documentId: input.documentId,
     authorId: input.userId,
     parentId,
@@ -405,12 +371,6 @@ export async function createComment(input: {
         ? input.anchorId.trim()
         : null,
     content: input.content.trim(),
-  });
-  await commentRepo.save(comment);
-
-  const saved = await commentRepo.findOneOrFail({
-    where: { id: comment.id },
-    relations: { author: true, resolvedBy: true },
   });
 
   return {
@@ -424,5 +384,72 @@ export async function createComment(input: {
     resolvedBy: saved.resolvedBy ? toUserSummary(saved.resolvedBy) : null,
     createdAt: saved.createdAt,
     updatedAt: saved.updatedAt,
+  };
+}
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export async function sendInviteMemberMail(input: {
+  documentId: string;
+  userId: string;
+  emailID: unknown;
+  role: unknown;
+}): Promise<DocumentMemberDto> {
+  const { doc, role: callerRole } = await resolveDocumentAccess(
+    input.documentId,
+    input.userId,
+  );
+
+  if (callerRole !== DocumentRole.OWNER) {
+    throw new HttpError(403, 'Only the document owner can invite members');
+  }
+
+  if (
+    input.role !== DocumentRole.EDITOR &&
+    input.role !== DocumentRole.VIEWER
+  ) {
+    throw new HttpError(400, 'Role must be EDITOR or VIEWER');
+  }
+
+  const email =
+    typeof input.emailID === 'string' ? input.emailID.trim().toLowerCase() : '';
+  if (!email || !EMAIL_PATTERN.test(email)) {
+    throw new HttpError(400, 'Valid emailID is required');
+  }
+
+  const targetUser = await findActiveUserByEmail(email);
+  if (!targetUser) {
+    throw new HttpError(404, 'No user found with that email');
+  }
+
+  if (targetUser.id === doc.ownerId) {
+    throw new HttpError(400, 'Document owner already has full access');
+  }
+
+  const member = await upsertDocumentMember({
+    documentId: doc.id,
+    userId: targetUser.id,
+    role: input.role,
+  });
+
+  const clientUrl = (process.env.CLIENT_URL || 'http://localhost:5173').replace(
+    /\/$/,
+    '',
+  );
+
+  await sendDocumentInviteEmail({
+    to: targetUser.email,
+    inviterName: doc.owner.name || doc.owner.email,
+    documentName: doc.name,
+    role: input.role,
+    documentUrl: `${clientUrl}/doc/${doc.id}`,
+  });
+
+  return {
+    id: member.id,
+    userId: member.userId,
+    role: member.role,
+    isPinned: member.isPinned,
+    user: toUserSummary(targetUser),
   };
 }

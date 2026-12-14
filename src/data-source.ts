@@ -23,7 +23,8 @@ export const AppDataSource = new DataSource({
   url: databaseUrl,
   ssl: useSsl ? { rejectUnauthorized: false } : false,
   synchronize: process.env.DB_SYNCHRONIZE === 'true',
-  logging: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
+  logging:
+    process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
   entities: [
     User,
     Session,

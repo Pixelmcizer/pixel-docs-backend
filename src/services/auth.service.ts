@@ -1,11 +1,21 @@
-import { randomUUID } from 'crypto';
 import bcrypt from 'bcryptjs';
-import { IsNull, MoreThan } from 'typeorm';
-import { AppDataSource } from '../data-source';
-import { Session } from '../entities/Session';
 import { TokenType } from '../entities/token-type.enum';
-import { User } from '../entities/User';
-import { VerificationToken } from '../entities/VerificationToken';
+import type { User } from '../entities/User';
+import {
+  completeEmailVerification,
+  completePasswordReset,
+  createSession,
+  findSessionWithUserByTokenHash,
+  findValidVerificationToken,
+  revokeSessionByTokenHash,
+  rotateSession,
+  upsertVerificationToken,
+} from '../repositories/auth.repository';
+import {
+  createOrRestoreUser,
+  findActiveUserById,
+  findUserByEmail,
+} from '../repositories/user.repository';
 import { REFRESH_TTL_MS } from '../utils/auth-cookies';
 import { HttpError } from '../utils/http-error';
 import { sendOtpEmail } from '../utils/mailer';
@@ -51,14 +61,11 @@ async function createSessionTokens(user: User): Promise<AuthSessionResult> {
   const rawRefreshToken = generateRefreshToken();
   const refreshTokenHash = hashToken(rawRefreshToken);
 
-  const sessionRepo = AppDataSource.getRepository(Session);
-  await sessionRepo.save(
-    sessionRepo.create({
-      userId: user.id,
-      tokenHash: refreshTokenHash,
-      expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
-    }),
-  );
+  await createSession({
+    userId: user.id,
+    tokenHash: refreshTokenHash,
+    expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
+  });
 
   return {
     accessToken: signAccessToken({ userId: user.id, email: user.email }),
@@ -77,19 +84,13 @@ async function issueOtp(
   const now = new Date();
   const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
 
-  await AppDataSource.createQueryBuilder()
-    .insert()
-    .into(VerificationToken)
-    .values({
-      id: randomUUID(),
-      userId,
-      tokenHash,
-      type,
-      expiresAt,
-      createdAt: now,
-    })
-    .orUpdate(['tokenHash', 'expiresAt', 'createdAt'], ['userId', 'type'])
-    .execute();
+  await upsertVerificationToken({
+    userId,
+    tokenHash,
+    type,
+    expiresAt,
+    createdAt: now,
+  });
 
   await sendOtpEmail(email, otp, type);
 }
@@ -110,31 +111,18 @@ export async function registerUser(input: {
     );
   }
 
-  const userRepo = AppDataSource.getRepository(User);
-  const existing = await userRepo.findOne({ where: { email } });
+  const existing = await findUserByEmail(email);
   if (existing && !existing.deletedAt) {
     throw new HttpError(409, 'An account with this email already exists');
   }
 
   const passwordHash = await bcrypt.hash(password, 12);
-
-  let user: User;
-  if (existing) {
-    existing.password = passwordHash;
-    existing.name = name || existing.name;
-    existing.isVerified = false;
-    existing.deletedAt = null;
-    user = await userRepo.save(existing);
-  } else {
-    user = await userRepo.save(
-      userRepo.create({
-        email,
-        password: passwordHash,
-        name: name || null,
-        isVerified: false,
-      }),
-    );
-  }
+  const user = await createOrRestoreUser({
+    existing,
+    email,
+    passwordHash,
+    name,
+  });
 
   await issueOtp(user.id, user.email, TokenType.EMAIL_VERIFY);
   return { email: user.email };
@@ -151,37 +139,22 @@ export async function verifyUserEmail(input: {
     throw new HttpError(400, 'Email and OTP code are required');
   }
 
-  const userRepo = AppDataSource.getRepository(User);
-  const tokenRepo = AppDataSource.getRepository(VerificationToken);
-
-  const user = await userRepo.findOne({ where: { email } });
+  const user = await findUserByEmail(email);
   if (!user || user.deletedAt) {
     throw new HttpError(404, 'Account not found');
   }
 
-  const tokenRecord = await tokenRepo.findOne({
-    where: {
-      userId: user.id,
-      type: TokenType.EMAIL_VERIFY,
-      tokenHash: hashToken(otp),
-      expiresAt: MoreThan(new Date()),
-    },
+  const tokenRecord = await findValidVerificationToken({
+    userId: user.id,
+    type: TokenType.EMAIL_VERIFY,
+    tokenHash: hashToken(otp),
   });
 
   if (!tokenRecord) {
     throw new HttpError(400, 'Invalid or expired OTP code');
   }
 
-  const updatedUser = await AppDataSource.transaction(async (manager) => {
-    user.isVerified = true;
-    const savedUser = await manager.save(User, user);
-    await manager.delete(VerificationToken, {
-      userId: user.id,
-      type: TokenType.EMAIL_VERIFY,
-    });
-    return savedUser;
-  });
-
+  const updatedUser = await completeEmailVerification(user);
   return createSessionTokens(updatedUser);
 }
 
@@ -199,9 +172,7 @@ export async function resendVerificationOtp(input: {
     throw new HttpError(400, 'Email is required');
   }
 
-  const user = await AppDataSource.getRepository(User).findOne({
-    where: { email },
-  });
+  const user = await findUserByEmail(email);
   if (!user || user.deletedAt) {
     throw new HttpError(404, 'Account not found');
   }
@@ -225,9 +196,7 @@ export async function loginUser(input: {
     throw new HttpError(400, 'Email and password are required');
   }
 
-  const user = await AppDataSource.getRepository(User).findOne({
-    where: { email },
-  });
+  const user = await findUserByEmail(email);
   if (!user || user.deletedAt || !user.password) {
     throw new HttpError(401, 'Invalid email or password');
   }
@@ -255,10 +224,7 @@ export async function refreshUserSession(
   }
 
   const currentHash = hashToken(rawRefreshToken);
-  const session = await AppDataSource.getRepository(Session).findOne({
-    where: { tokenHash: currentHash },
-    relations: { user: true },
-  });
+  const session = await findSessionWithUserByTokenHash(currentHash);
 
   if (
     !session ||
@@ -275,20 +241,11 @@ export async function refreshUserSession(
   const nextRawRefreshToken = generateRefreshToken();
   const nextHash = hashToken(nextRawRefreshToken);
 
-  await AppDataSource.transaction(async (manager) => {
-    await manager.update(
-      Session,
-      { id: session.id },
-      { revokedAt: new Date() },
-    );
-    await manager.save(
-      Session,
-      manager.create(Session, {
-        userId: session.userId,
-        tokenHash: nextHash,
-        expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
-      }),
-    );
+  await rotateSession({
+    currentSessionId: session.id,
+    userId: session.userId,
+    nextTokenHash: nextHash,
+    nextExpiresAt: new Date(Date.now() + REFRESH_TTL_MS),
   });
 
   return {
@@ -306,13 +263,7 @@ export async function logoutUser(rawRefreshToken: unknown): Promise<void> {
     return;
   }
 
-  await AppDataSource.getRepository(Session).update(
-    {
-      tokenHash: hashToken(rawRefreshToken),
-      revokedAt: IsNull(),
-    },
-    { revokedAt: new Date() },
-  );
+  await revokeSessionByTokenHash(hashToken(rawRefreshToken));
 }
 
 export async function requestPasswordReset(rawEmail: unknown): Promise<void> {
@@ -321,9 +272,7 @@ export async function requestPasswordReset(rawEmail: unknown): Promise<void> {
     throw new HttpError(400, 'Email is required');
   }
 
-  const user = await AppDataSource.getRepository(User).findOne({
-    where: { email },
-  });
+  const user = await findUserByEmail(email);
   if (user && !user.deletedAt) {
     await enforceUserOtpRateLimit(user.id);
     await issueOtp(user.id, user.email, TokenType.PASSWORD_RESET);
@@ -347,22 +296,15 @@ export async function resetUserPassword(input: {
     );
   }
 
-  const user = await AppDataSource.getRepository(User).findOne({
-    where: { email },
-  });
+  const user = await findUserByEmail(email);
   if (!user || user.deletedAt) {
     throw new HttpError(400, 'Invalid or expired reset code');
   }
 
-  const tokenRecord = await AppDataSource.getRepository(
-    VerificationToken,
-  ).findOne({
-    where: {
-      userId: user.id,
-      type: TokenType.PASSWORD_RESET,
-      tokenHash: hashToken(otp),
-      expiresAt: MoreThan(new Date()),
-    },
+  const tokenRecord = await findValidVerificationToken({
+    userId: user.id,
+    type: TokenType.PASSWORD_RESET,
+    tokenHash: hashToken(otp),
   });
 
   if (!tokenRecord) {
@@ -370,31 +312,12 @@ export async function resetUserPassword(input: {
   }
 
   const passwordHash = await bcrypt.hash(newPassword, 12);
-
-  await AppDataSource.transaction(async (manager) => {
-    await manager.update(
-      User,
-      { id: user.id },
-      { password: passwordHash, isVerified: true, updatedAt: new Date() },
-    );
-    await manager.delete(VerificationToken, {
-      userId: user.id,
-      type: TokenType.PASSWORD_RESET,
-    });
-    await manager.update(
-      Session,
-      { userId: user.id, revokedAt: IsNull() },
-      { revokedAt: new Date() },
-    );
-  });
+  await completePasswordReset(user.id, passwordHash);
 }
 
 export async function getCurrentUser(userId: string): Promise<SanitizedUser> {
-  const user = await AppDataSource.getRepository(User).findOne({
-    where: { id: userId },
-  });
-
-  if (!user || user.deletedAt) {
+  const user = await findActiveUserById(userId);
+  if (!user) {
     throw new HttpError(404, 'User not found');
   }
 

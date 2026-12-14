@@ -7,6 +7,7 @@ import {
   getDocumentById,
   listComments,
   listDocuments,
+  sendInviteMemberMail,
   updateDocument,
 } from '../services/document.service';
 import { HttpError } from '../utils/http-error';
@@ -234,6 +235,34 @@ export async function addComment(
       res,
       'Create comment error',
       'Failed to add comment',
+      error,
+    );
+  }
+}
+
+export async function inviteMember(
+  req: AuthenticatedRequest,
+  res: Response,
+): Promise<void> {
+  try {
+    if (!req.user) {
+      res.status(401).json({ message: 'Unauthorized' });
+      return;
+    }
+
+    const member = await sendInviteMemberMail({
+      documentId: getParamId(req),
+      userId: req.user.id,
+      emailID: req.body?.emailID ?? req.body?.email,
+      role: req.body?.role,
+    });
+
+    res.status(200).json({ member });
+  } catch (error) {
+    handleControllerError(
+      res,
+      'Invite member error',
+      'Failed to invite member',
       error,
     );
   }

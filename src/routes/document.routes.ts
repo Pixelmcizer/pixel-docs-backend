@@ -4,6 +4,7 @@ import {
   create,
   getById,
   getComments,
+  inviteMember,
   list,
   remove,
   update,
@@ -23,5 +24,6 @@ router.delete('/:id', remove);
 
 router.get('/:id/comments', getComments);
 router.post('/:id/comments', addComment);
+router.post('/:id/invite', inviteMember);
 
 export default router;
